@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import date, datetime
 
 from flask import current_app
@@ -10,6 +11,41 @@ from paho.mqtt import publish
 from .extensions import db
 from .models import Car, FuelEntry, MqttPublishedCar
 from .statistics import fuel_statistics, monthly_total_cost, next_service_summary
+
+
+_worker_lock = threading.Lock()
+
+
+def schedule_publish(app) -> None:
+    """Queue MQTT synchronization without blocking startup or HTTP responses.
+
+    One daemon thread per Flask worker publishes a fresh DB snapshot. Repeated
+    requests are coalesced, and an unavailable broker cannot exhaust HTTP
+    request threads.
+    """
+    if not _settings():
+        return
+
+    with _worker_lock:
+        worker = getattr(app, "_carapp_mqtt_thread", None)
+        if worker is None or not worker.is_alive():
+            pending = threading.Event()
+
+            def run():
+                while True:
+                    pending.wait()
+                    pending.clear()
+                    with app.app_context():
+                        publish_safely()
+
+            worker = threading.Thread(
+                target=run, name="carapp-mqtt-publisher", daemon=True
+            )
+            app._carapp_mqtt_pending = pending
+            app._carapp_mqtt_thread = worker
+            worker.start()
+
+        app._carapp_mqtt_pending.set()
 
 
 SENSORS = {
@@ -33,6 +69,8 @@ BINARY_SENSORS = {
 
 
 def _settings():
+    if os.environ.get("CARAPP_MQTT_ENABLED", "true").strip().lower() in ("0", "false", "no", "off"):
+        return None
     host = (os.environ.get("MQTT_HOST") or "").strip()
     username = (os.environ.get("MQTT_USERNAME") or "").strip()
     password = os.environ.get("MQTT_PASSWORD") or ""
